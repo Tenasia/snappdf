@@ -100,6 +100,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
     }
+
+    if ($error && ($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'snappdf-demo') {
+        http_response_code(422);
+        header('Content-Type: text/plain; charset=utf-8');
+        exit($error);
+    }
 }
 ?>
 <!doctype html>
@@ -110,10 +116,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <title>snappdf demo</title>
     <style>
         body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; }
-        textarea { width: 100%; height: 60vh; font: 13px/1.4 ui-monospace, monospace; box-sizing: border-box; }
+        textarea { width: 100%; height: 40vh; font: 13px/1.4 ui-monospace, monospace; box-sizing: border-box; }
         button { margin-top: .75rem; padding: .6rem 1.2rem; font-size: 1rem; cursor: pointer; }
         .error { color: #b91c1c; }
         small { color: #6b7280; }
+        button:disabled { opacity: .6; cursor: progress; }
+        #status { margin-top: 1rem; padding: .75rem 1rem; border-radius: 8px; background: #f3f4f6; }
+        #status[data-state="error"] { background: #fef2f2; color: #b91c1c; }
+        #status[data-state="done"] { background: #ecfdf5; color: #065f46; }
+        #status progress { width: 100%; height: .5rem; margin-top: .5rem; }
+        .spinner { display: inline-block; width: 1em; height: 1em; margin-right: .5rem; vertical-align: -.15em;
+            border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.4s; } }
+        #file-info { color: #065f46; }
     </style>
 </head>
 <body>
@@ -122,9 +138,89 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <?php if ($error): ?><p class="error" role="alert"><?= htmlspecialchars($error) ?></p><?php endif ?>
     <form method="post" enctype="multipart/form-data" target="_blank">
         <p><label for="file">Upload an .html file</label> <input id="file" name="file" type="file" accept=".html,.htm,text/html"> <small>(used instead of the text box)</small></p>
+        <p id="file-info" hidden></p>
         <label for="html">Or paste HTML</label>
         <textarea id="html" name="html" spellcheck="false"><?= htmlspecialchars((string) $html) ?></textarea>
         <button type="submit">Render PDF</button>
+        <div id="status" role="status" aria-live="polite" hidden></div>
     </form>
+    <script>
+    (() => {
+        const form = document.querySelector('form');
+        const fileInput = document.getElementById('file');
+        const fileInfo = document.getElementById('file-info');
+        const button = form.querySelector('button');
+        const status = document.getElementById('status');
+        const mb = (n) => (n / 1048576).toFixed(n < 104858 ? 2 : 1) + ' MB';
+        let timer;
+
+        const show = (state, html) => {
+            status.hidden = false;
+            status.dataset.state = state;
+            status.innerHTML = html;
+            status.scrollIntoView({ block: 'nearest' });
+        };
+        const esc = (t) => t.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+        fileInput.addEventListener('change', () => {
+            const f = fileInput.files[0];
+            fileInfo.hidden = !f;
+            if (f) fileInfo.textContent = `✓ Selected ${f.name} (${mb(f.size)}). It will be used instead of the text box.`;
+        });
+
+        form.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const f = fileInput.files[0];
+            if (f && f.size > 5 * 1048576) return show('error', `${esc(f.name)} is ${mb(f.size)}. The limit is 5 MB.`);
+
+            // Open the tab now, while we still have the click; browsers block pop-ups opened later.
+            const tab = window.open('', '_blank');
+            if (tab) tab.document.write('<title>Rendering PDF…</title><body style="font:16px system-ui;display:grid;place-items:center;height:90vh;margin:0;background:#111;color:#eee">Rendering your PDF…</body>');
+
+            const started = performance.now();
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', location.href);
+            xhr.setRequestHeader('X-Requested-With', 'snappdf-demo');
+            xhr.responseType = 'blob';
+            button.disabled = true;
+            show('busy', '<span class="spinner" aria-hidden="true"></span>Uploading… <span id="pct">0%</span><progress max="100" value="0"></progress>');
+
+            xhr.upload.onprogress = (e) => {
+                if (!e.lengthComputable) return;
+                const pct = Math.round((e.loaded / e.total) * 100);
+                status.querySelector('progress')?.setAttribute('value', pct);
+                const label = document.getElementById('pct');
+                if (label) label.textContent = `${pct}% of ${mb(e.total)}`;
+            };
+            xhr.upload.onload = () => {
+                show('busy', '<span class="spinner" aria-hidden="true"></span>Uploaded ✓ Rendering PDF… <span id="secs">0s</span>');
+                timer = setInterval(() => {
+                    const secs = document.getElementById('secs');
+                    if (secs) secs.textContent = Math.round((performance.now() - started) / 1000) + 's';
+                }, 500);
+            };
+            xhr.onloadend = async () => {
+                clearInterval(timer);
+                button.disabled = false;
+                const secs = ((performance.now() - started) / 1000).toFixed(1);
+
+                if (xhr.status === 200 && xhr.response?.type === 'application/pdf') {
+                    const url = URL.createObjectURL(xhr.response);
+                    if (tab && !tab.closed) tab.location = url;
+                    show('done', `✓ PDF ready (${mb(xhr.response.size)}, ${secs}s)${tab ? ', opened in a new tab' : ''}. `
+                        + `<a href="${url}" target="_blank">Open PDF</a> · <a href="${url}" download="snappdf-demo.pdf">Download</a>`);
+                    return;
+                }
+
+                if (tab) tab.close();
+                const message = xhr.status === 0 ? 'Network error. Check your connection and try again.'
+                    : xhr.status === 401 ? 'Your session expired. Reload the page and sign in again.'
+                    : (await xhr.response?.text?.()) || `Rendering failed (HTTP ${xhr.status}).`;
+                show('error', esc(message.slice(0, 300)));
+            };
+            xhr.send(new FormData(form));
+        });
+    })();
+    </script>
 </body>
 </html>
