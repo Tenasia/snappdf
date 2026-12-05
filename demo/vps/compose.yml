@@ -1,0 +1,30 @@
+# Production copy lives at /opt/snappdf/compose.yml on the VPS, outside the git checkout,
+# so a push to the repo can change the app image but never these runtime settings.
+services:
+  snappdf:
+    build:
+      context: ./src
+      dockerfile: demo/Dockerfile
+    image: snappdf-demo:latest
+    container_name: snappdf-demo
+    restart: unless-stopped
+    env_file: ./.env
+    # Shares a 2-core box with the CRM: cap CPU, memory and processes.
+    cpus: 1.0
+    mem_limit: 768m
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    networks:
+      - snappdf
+
+networks:
+  # Created by the CRM's docker-compose.prod.yml; Caddy joins it to proxy pdf.misquillaci.com.
+  snappdf:
+    external: true
+    name: snappdf
