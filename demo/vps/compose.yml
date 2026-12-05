@@ -12,7 +12,7 @@ services:
     # Shares a 2-core box with the CRM: cap CPU, memory and processes.
     cpus: 1.0
     mem_limit: 768m
-    pids_limit: 128
+    pids_limit: 512  # Chromium alone uses ~125 threads; 128 made renders hang
     security_opt:
       - no-new-privileges:true
     logging:
