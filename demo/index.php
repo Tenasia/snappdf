@@ -2,13 +2,67 @@
 
 declare(strict_types=1);
 
-// Demo page: paste or upload HTML, get a PDF. HTML only, behind basic auth, Chromium network off.
+// Demo page: paste or upload HTML, get a PDF. HTML only, Chromium network off.
+// Basic auth unless DEMO_AUTH=off; renders are limited per client and in total either way.
 
 require __DIR__ . '/../vendor/autoload.php';
 
 use Beganovich\Snappdf\Snappdf;
 
 const MAX_HTML_BYTES = 5 * 1024 * 1024;
+const MAX_CONCURRENT_RENDERS = 2;
+const RATE_LIMIT = 10;      // renders per client...
+const RATE_WINDOW = 600;    // ...per this many seconds
+
+// The client's IP: behind a proxy (private REMOTE_ADDR) take the rightmost public X-Forwarded-For
+// entry, which the nearest trusted proxy added; leftmost entries can be forged by the client.
+function client_ip(): string
+{
+    $public = fn ($ip) => filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+    $remote = $_SERVER['REMOTE_ADDR'];
+    if ($public($remote)) {
+        return $remote;
+    }
+    foreach (array_reverse(explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'] ?? '')) as $ip) {
+        if ($public(trim($ip))) {
+            return trim($ip);
+        }
+    }
+    return $remote;
+}
+
+// Records one render for $ip. Returns 0 if allowed, otherwise the seconds until the next one is.
+function rate_limit_wait(string $ip): int
+{
+    $dir = sys_get_temp_dir() . '/snappdf-rate';
+    @mkdir($dir, 0700);
+    $fh = fopen($dir . '/' . sha1($ip), 'c+');
+    flock($fh, LOCK_EX);
+    $now = time();
+    $hits = array_values(array_filter(json_decode(stream_get_contents($fh) ?: '[]', true) ?: [], fn ($t) => $t > $now - RATE_WINDOW));
+    $wait = count($hits) >= RATE_LIMIT ? $hits[0] + RATE_WINDOW - $now + 1 : 0;
+    if (!$wait) {
+        $hits[] = $now;
+    }
+    ftruncate($fh, 0);
+    rewind($fh);
+    fwrite($fh, json_encode($hits));
+    fclose($fh);
+    return $wait;
+}
+
+// Takes one of MAX_CONCURRENT_RENDERS slots; the lock is released when the handle closes.
+function take_render_slot()
+{
+    for ($i = 0; $i < MAX_CONCURRENT_RENDERS; $i++) {
+        $fh = fopen(sys_get_temp_dir() . "/snappdf-slot-{$i}.lock", 'c');
+        if (flock($fh, LOCK_EX | LOCK_NB)) {
+            return $fh;
+        }
+        fclose($fh);
+    }
+    return null;
+}
 
 // Chromium fetches the document from this server over loopback (no credentials), by one-time token.
 if (preg_match('#^/_doc/([a-f0-9]{32})$#', parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH), $m)) {
@@ -29,24 +83,27 @@ if ($_SERVER['REMOTE_ADDR'] === '127.0.0.1') {
     exit;
 }
 
-$user = getenv('DEMO_USER') ?: '';
-$pass = getenv('DEMO_PASSWORD') ?: '';
+if (strtolower(getenv('DEMO_AUTH') ?: 'on') !== 'off') {
+    $user = getenv('DEMO_USER') ?: '';
+    $pass = getenv('DEMO_PASSWORD') ?: '';
 
-if ($user === '' || $pass === '') {
-    http_response_code(503);
-    exit('DEMO_USER and DEMO_PASSWORD must be set.');
-}
+    if ($user === '' || $pass === '') {
+        http_response_code(503);
+        exit('DEMO_USER and DEMO_PASSWORD must be set, or DEMO_AUTH=off.');
+    }
 
-$userOk = hash_equals($user, $_SERVER['PHP_AUTH_USER'] ?? '');
-$passOk = hash_equals($pass, $_SERVER['PHP_AUTH_PW'] ?? '');
+    $userOk = hash_equals($user, $_SERVER['PHP_AUTH_USER'] ?? '');
+    $passOk = hash_equals($pass, $_SERVER['PHP_AUTH_PW'] ?? '');
 
-if (!$userOk || !$passOk) {
-    header('WWW-Authenticate: Basic realm="snappdf demo"');
-    http_response_code(401);
-    exit('Authentication required.');
+    if (!$userOk || !$passOk) {
+        header('WWW-Authenticate: Basic realm="snappdf demo"');
+        http_response_code(401);
+        exit('Authentication required.');
+    }
 }
 
 $error = null;
+$status = 422;
 $html = $_POST['html'] ?? file_get_contents(__DIR__ . '/sample.html');
 $upload = $_FILES['file'] ?? null;
 
@@ -65,6 +122,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = 'Paste or upload some HTML first.';
     } elseif (strlen($source) > MAX_HTML_BYTES) {
         $error = 'HTML is larger than 5 MB.';
+    } elseif ($wait = rate_limit_wait(client_ip())) {
+        $status = 429;
+        header("Retry-After: {$wait}");
+        $error = sprintf('You can make %d PDFs every %d minutes. Try again in %d minute(s).', RATE_LIMIT, RATE_WINDOW / 60, (int) ceil($wait / 60));
+    } elseif (!($slot = take_render_slot())) {
+        $status = 429;
+        header('Retry-After: 10');
+        $error = 'The PDF maker is busy right now. Try again in a few seconds.';
     } else {
         // Default to no page margins; a later @page rule in the document still wins.
         $style = '<style>@page { margin: 0 }</style>';
@@ -91,6 +156,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = 'Rendering failed. Check the server log.';
         } finally {
             unlink($doc); // before any exit: exit() skips finally blocks
+            fclose($slot);
         }
 
         if (!$error) {
@@ -101,8 +167,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    if ($error) {
+        http_response_code($status);
+    }
+
     if ($error && ($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '') === 'snappdf-demo') {
-        http_response_code(422);
         header('Content-Type: text/plain; charset=utf-8');
         exit($error);
     }
@@ -134,7 +203,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 </head>
 <body>
     <h1>snappdf demo</h1>
-    <p>Paste or upload HTML and render it to PDF with headless Chromium. <small>HTML only, max 5 MB. External images, fonts and links are blocked, so inline them. Pages have no margins unless the HTML sets an <code>@page</code> rule.</small></p>
+    <p>Paste or upload HTML and render it to PDF with headless Chromium. <small>HTML only, max 5 MB. External images, fonts and links are blocked, so inline them. Pages have no margins unless the HTML sets an <code>@page</code> rule. Up to <?= RATE_LIMIT ?> PDFs every <?= RATE_WINDOW / 60 ?> minutes.</small></p>
     <?php if ($error): ?><p class="error" role="alert"><?= htmlspecialchars($error) ?></p><?php endif ?>
     <form method="post" enctype="multipart/form-data" target="_blank">
         <p><label for="file">Upload an .html file</label> <input id="file" name="file" type="file" accept=".html,.htm,text/html"> <small>(used instead of the text box)</small></p>
