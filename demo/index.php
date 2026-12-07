@@ -10,6 +10,10 @@ require __DIR__ . '/../vendor/autoload.php';
 use Beganovich\Snappdf\Snappdf;
 
 const MAX_HTML_BYTES = 5 * 1024 * 1024;
+const MAX_API_HTML_BYTES = 16 * 1024 * 1024; // reports inline their images as data: URIs (fcg is ~9 MB)
+// Callers send compact JSON (unescaped slashes and Unicode), so the body is close to the HTML size.
+// Caddy enforces the same limit before the request reaches PHP, which buffers whole bodies.
+const MAX_API_BODY_BYTES = 20 * 1024 * 1024;
 const MAX_CONCURRENT_RENDERS = 2;
 const RATE_LIMIT = 10;      // renders per client...
 const RATE_WINDOW = 600;    // ...per this many seconds
@@ -64,6 +68,123 @@ function take_render_slot()
     return null;
 }
 
+// Renders $html to PDF bytes. $pageCss is injected at the top of <head>, so a later @page rule in the document still wins.
+// Served over http (not file://) so the page cannot embed local files such as /proc/self/environ. Every
+// other request goes to a dead proxy, so the page cannot reach the internet or other services on the host network.
+function render_pdf(string $html, string $pageCss): string
+{
+    // This variable replaces the library's whole argument list, which would drop the network block below.
+    if (getenv('SNAPPDF_EXECUTABLE_ARGUMENTS')) {
+        throw new RuntimeException('SNAPPDF_EXECUTABLE_ARGUMENTS is set; refusing to render without the network block.');
+    }
+
+    $style = "<style>{$pageCss}</style>";
+    $html = preg_match('/<head\b[^>]*>/i', $html)
+        ? preg_replace('/<head\b[^>]*>/i', '$0' . $style, $html, 1)
+        : preg_replace('/^(\s*<!doctype[^>]*>)?/i', '$1' . $style, $html, 1);
+
+    $token = bin2hex(random_bytes(16));
+    $doc = sys_get_temp_dir() . "/snappdf-doc-{$token}.html";
+    file_put_contents($doc, $html);
+    $port = (int) $_SERVER['SERVER_PORT'];
+
+    try {
+        return (new Snappdf())
+            ->setUrl("http://127.0.0.1:{$port}/_doc/{$token}")
+            ->addChromiumArguments("--proxy-server=127.0.0.1:9 --proxy-bypass-list=<-loopback>;127.0.0.1:{$port}")
+            ->waitBeforePrinting(2000)
+            ->generate();
+    } finally {
+        unlink($doc);
+    }
+}
+
+// PDF_API_TOKENS="name:token,name:token" => [name => token]
+function api_tokens(): array
+{
+    $tokens = [];
+    foreach (explode(',', getenv('PDF_API_TOKENS') ?: '') as $pair) {
+        [$name, $token] = array_pad(explode(':', trim($pair), 2), 2, '');
+        if ($name !== '' && $token !== '') {
+            $tokens[$name] = $token;
+        }
+    }
+    return $tokens;
+}
+
+function api_reply(int $status, string $body, array $headers = []): never
+{
+    http_response_code($status);
+    header('Content-Type: text/plain; charset=utf-8');
+    foreach ($headers as $h) {
+        header($h);
+    }
+    exit($body);
+}
+
+// POST /api/pdf: JSON in, PDF out, bearer token per app (see README).
+function handle_api(): never
+{
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+        api_reply(405, 'Method not allowed.', ['Allow: POST']);
+    }
+
+    $bearer = preg_match('/^Bearer (.+)$/', $_SERVER['HTTP_AUTHORIZATION'] ?? '', $m) ? $m[1] : '';
+    $name = null;
+    foreach (api_tokens() as $n => $token) { // no early exit: compare every entry
+        if (hash_equals($token, $bearer)) {
+            $name = $n;
+        }
+    }
+    if ($name === null) {
+        api_reply(401, 'Unauthorized.');
+    }
+
+    // PHP discards bodies over post_max_size, so check the declared length before reading.
+    if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > MAX_API_BODY_BYTES) {
+        api_reply(413, sprintf('Request body is larger than %d MB.', MAX_API_BODY_BYTES / 1024 / 1024));
+    }
+
+    // Answer 429 at once when both slots are busy: a waiting request would hold a PHP worker
+    // that Chromium needs to fetch /_doc, stalling the renders in progress. Callers retry.
+    if (!($slot = take_render_slot())) {
+        api_reply(429, 'The PDF maker is busy. Try again shortly.', ['Retry-After: 2']);
+    }
+
+    $raw = stream_get_contents(fopen('php://input', 'r'), MAX_API_BODY_BYTES);
+    $body = json_decode($raw === false ? '' : $raw, true);
+    $html = is_array($body) ? ($body['html'] ?? null) : null;
+    if (!is_string($html) || trim($html) === '') {
+        api_reply(400, 'Send JSON with a non-empty "html" string.');
+    }
+    if (strlen($html) > MAX_API_HTML_BYTES) {
+        api_reply(413, sprintf('HTML is larger than %d MB.', MAX_API_HTML_BYTES / 1024 / 1024));
+    }
+
+    $paper = strtolower((string) ($body['paper'] ?? 'A4'));
+    $landscape = ($body['landscape'] ?? false) === true;
+    if (!in_array($paper, ['a4', 'letter'], true) || !is_bool($body['landscape'] ?? false)) {
+        api_reply(400, 'Invalid "paper" (A4 or Letter) or "landscape" (boolean).');
+    }
+    $filename = substr(preg_replace('/[^A-Za-z0-9._-]/', '', (string) ($body['filename'] ?? '')), 0, 100) ?: 'document.pdf';
+
+    $start = microtime(true);
+    try {
+        $pdf = render_pdf($html, '@page { size: ' . ($paper === 'a4' ? 'A4' : 'Letter') . ($landscape ? ' landscape' : ' portrait') . '; margin: 0 }');
+    } catch (Throwable $e) {
+        error_log("pdf api: {$name} failed: " . $e->getMessage());
+        api_reply(500, 'Conversion failed.');
+    } finally {
+        fclose($slot);
+    }
+
+    error_log(sprintf('pdf api: %s %dB %dms', $name, strlen($pdf), (microtime(true) - $start) * 1000));
+    header('Content-Type: application/pdf');
+    header("Content-Disposition: attachment; filename=\"{$filename}\"");
+    echo $pdf;
+    exit;
+}
+
 // Chromium fetches the document from this server over loopback (no credentials), by one-time token.
 if (preg_match('#^/_doc/([a-f0-9]{32})$#', parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH), $m)) {
     $doc = sys_get_temp_dir() . "/snappdf-doc-{$m[1]}.html";
@@ -71,6 +192,9 @@ if (preg_match('#^/_doc/([a-f0-9]{32})$#', parse_url($_SERVER['REQUEST_URI'], PH
         http_response_code(404);
         exit;
     }
+    // No scripts in any rendered document: WebRTC (STUN/TURN over UDP) ignores the proxy, so scripts
+    // are the one way a page could still reach the network. A response header can't be loosened by the page.
+    header("Content-Security-Policy: script-src 'none'");
     header('Content-Type: text/html; charset=utf-8');
     readfile($doc);
     exit;
@@ -81,6 +205,11 @@ if (preg_match('#^/_doc/([a-f0-9]{32})$#', parse_url($_SERVER['REQUEST_URI'], PH
 if ($_SERVER['REMOTE_ADDR'] === '127.0.0.1') {
     http_response_code(404);
     exit;
+}
+
+// The API has its own bearer-token auth, so it must not get the basic-auth challenge below.
+if (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) === '/api/pdf') {
+    handle_api();
 }
 
 if (strtolower(getenv('DEMO_AUTH') ?: 'on') !== 'off') {
@@ -131,31 +260,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         header('Retry-After: 10');
         $error = 'The PDF maker is busy right now. Try again in a few seconds.';
     } else {
-        // Default to no page margins; a later @page rule in the document still wins.
-        $style = '<style>@page { margin: 0 }</style>';
-        $source = preg_match('/<head\b[^>]*>/i', $source)
-            ? preg_replace('/<head\b[^>]*>/i', '$0' . $style, $source, 1)
-            : preg_replace('/^(\s*<!doctype[^>]*>)?/i', '$1' . $style, $source, 1);
-
-        $token = bin2hex(random_bytes(16));
-        $doc = sys_get_temp_dir() . "/snappdf-doc-{$token}.html";
-        file_put_contents($doc, $source);
-        $port = (int) $_SERVER['SERVER_PORT'];
-
         try {
-            // Served over http (not file://) so the page cannot embed local files such as
-            // /proc/self/environ. Every other request goes to a dead proxy, so the page cannot
-            // reach the internet or other services on the host network.
-            $pdf = (new Snappdf())
-                ->setUrl("http://127.0.0.1:{$port}/_doc/{$token}")
-                ->addChromiumArguments("--proxy-server=127.0.0.1:9 --proxy-bypass-list=<-loopback>;127.0.0.1:{$port}")
-                ->waitBeforePrinting(2000)
-                ->generate();
+            // Default to no page margins; a later @page rule in the document still wins.
+            $pdf = render_pdf($source, '@page { margin: 0 }');
         } catch (Throwable $e) {
             error_log('snappdf demo: ' . $e->getMessage());
             $error = 'Conversion failed. Please try again.';
         } finally {
-            unlink($doc); // before any exit: exit() skips finally blocks
             fclose($slot);
         }
 

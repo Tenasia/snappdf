@@ -200,10 +200,10 @@ class Snappdf
             return;
         }
 
-        unlink($tempFile);
+        @unlink($tempFile);
 
         if ($content['type'] === 'html') {
-            unlink($content['content']);
+            @unlink($content['content']);
         }
 
         (new Filesystem())->remove($userDataDir);
@@ -211,6 +211,13 @@ class Snappdf
 
     public function generate(): ?string
     {
+        if (!$this->getUrl() && !$this->getHtml()) {
+            throw new MissingContent('No content provided. Make sure you call setHtml() or setUrl() before generate().');
+        }
+
+        // Resolve the browser before creating temporary files, so a missing binary leaves nothing behind.
+        $chromiumPath = $this->getChromiumPath();
+
         $content = [
             'type' => null,
             'content' => null,
@@ -230,10 +237,6 @@ class Snappdf
             $content['content'] = $temporaryFile;
         }
 
-        if (!$content['content']) {
-            throw new MissingContent('No content provided. Make sure you call setHtml() or setUrl() before generate().');
-        }
-
         $pdf = tempnam(sys_get_temp_dir(), 'pdf_');
         rename($pdf, $pdf .= '.pdf');
 
@@ -243,7 +246,7 @@ class Snappdf
         
         $userDataDir = sys_get_temp_dir() . '/snappdf_' . bin2hex(random_bytes(8));
 
-        $commandInput = [$this->getChromiumPath()];
+        $commandInput = [$chromiumPath];
 
         foreach ($this->getChromiumArguments() as $argument) {
             array_push($commandInput, $argument);
@@ -262,17 +265,18 @@ class Snappdf
         // let a tainted argument such as setUrl($url) inject shell commands on Windows).
         $process = new Process($commandInput);
 
-        $process->run();
+        try {
+            $process->run();
 
-        if (!$process->isSuccessful()) {
-            throw new \Symfony\Component\Process\Exception\ProcessFailedException($process);
+            if (!$process->isSuccessful()) {
+                throw new \Symfony\Component\Process\Exception\ProcessFailedException($process);
+            }
+
+            return file_get_contents($pdf);
+        } finally {
+            // Also on failure, so a timeout or crash leaves no rendered document or browser profile behind.
+            $this->cleanup($pdf, $content, $userDataDir);
         }
-
-        $pdfContent = file_get_contents($pdf);
-
-        $this->cleanup($pdf, $content, $userDataDir);
-
-        return $pdfContent;
     }
 
     public function save(string $path): void
