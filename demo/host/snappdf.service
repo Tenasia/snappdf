@@ -1,0 +1,33 @@
+# snappdf PDF service on a plain host (no Docker). Install: see demo/host/README.md.
+[Unit]
+Description=snappdf HTML-to-PDF service (form + /api/pdf)
+After=network.target
+
+[Service]
+User=snappdf
+Group=snappdf
+WorkingDirectory=/opt/snappdf/src
+# DEMO_AUTH, DEMO_USER, DEMO_PASSWORD, PDF_API_TOKENS (root-only file, never in git)
+EnvironmentFile=/etc/snappdf/snappdf.env
+Environment=SNAPPDF_EXECUTABLE_PATH=/usr/bin/google-chrome-stable SNAPPDF_SKIP_DOWNLOAD=true PHP_CLI_SERVER_WORKERS=8 HOME=/var/lib/snappdf
+# Network isolation for everything this unit runs (PHP and Chrome): the firewall lets the
+# snappdf user open only loopback port 8095 (Chrome's /_doc fetch); systemd adds a localhost-only filter.
+ExecStartPre=+/opt/snappdf/src/demo/host/firewall.sh up 8095
+ExecStart=/usr/bin/php -d upload_max_filesize=5M -d post_max_size=21M -d memory_limit=256M -d display_errors=0 -d log_errors=1 -S 127.0.0.1:8095 -t demo demo/index.php
+ExecStopPost=+/opt/snappdf/src/demo/host/firewall.sh down
+Restart=on-failure
+RestartSec=3
+IPAddressDeny=any
+IPAddressAllow=localhost
+StateDirectory=snappdf
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+# Shares the box with the assessment apps: cap CPU, memory and processes.
+CPUQuota=100%
+MemoryMax=1G
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target
