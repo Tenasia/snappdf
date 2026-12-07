@@ -23,7 +23,7 @@ class ApiTest extends TestCase
         $env = array_merge(getenv(), ['DEMO_AUTH' => 'on', 'DEMO_USER' => 'u', 'DEMO_PASSWORD' => 'p',
             'PDF_API_TOKENS' => 'ema-dev:abc,wdi-dev:def', 'PHP_CLI_SERVER_WORKERS' => '4']);
         $demo = dirname(__DIR__) . '/demo';
-        self::$server = proc_open([PHP_BINARY, '-d', 'post_max_size=6M', '-S', '0.0.0.0:' . self::$port, '-t', $demo, $demo . '/index.php'],
+        self::$server = proc_open([PHP_BINARY, '-d', 'post_max_size=21M', '-S', '0.0.0.0:' . self::$port, '-t', $demo, $demo . '/index.php'],
             [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']], $pipes, null, $env);
 
         for ($i = 0; $i < 50 && !@fsockopen(self::$host, self::$port); $i++) {
@@ -88,7 +88,7 @@ class ApiTest extends TestCase
 
     public function testTooLargeHtmlIs413()
     {
-        $this->assertSame(413, $this->request('/api/pdf', 'POST', 'abc', ['html' => str_repeat('a', 5 * 1024 * 1024 + 1)])[0]);
+        $this->assertSame(413, $this->request('/api/pdf', 'POST', 'abc', ['html' => str_repeat('a', 16 * 1024 * 1024 + 1)])[0]);
     }
 
     public function testValidRequestReturnsPdf()

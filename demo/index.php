@@ -10,6 +10,7 @@ require __DIR__ . '/../vendor/autoload.php';
 use Beganovich\Snappdf\Snappdf;
 
 const MAX_HTML_BYTES = 5 * 1024 * 1024;
+const MAX_API_HTML_BYTES = 16 * 1024 * 1024; // reports inline their images as data: URIs (fcg is ~9 MB)
 const MAX_CONCURRENT_RENDERS = 2;
 const RATE_LIMIT = 10;      // renders per client...
 const RATE_WINDOW = 600;    // ...per this many seconds
@@ -131,15 +132,20 @@ function handle_api(): never
         api_reply(401, 'Unauthorized.');
     }
 
+    // JSON escaping adds some overhead. PHP discards bodies over post_max_size, so check the declared length first.
+    $maxBody = MAX_API_HTML_BYTES + 4 * 1024 * 1024;
+    if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > $maxBody) {
+        api_reply(413, 'HTML is larger than 16 MB.');
+    }
     $input = fopen('php://input', 'r');
-    $raw = stream_get_contents($input, MAX_HTML_BYTES + 1024 * 1024); // JSON escaping adds some overhead
+    $raw = stream_get_contents($input, $maxBody);
     $body = json_decode($raw === false ? '' : $raw, true);
     $html = is_array($body) ? ($body['html'] ?? null) : null;
     if (!is_string($html) || trim($html) === '') {
         api_reply(400, 'Send JSON with a non-empty "html" string.');
     }
-    if (strlen($html) > MAX_HTML_BYTES) {
-        api_reply(413, 'HTML is larger than 5 MB.');
+    if (strlen($html) > MAX_API_HTML_BYTES) {
+        api_reply(413, 'HTML is larger than 16 MB.');
     }
 
     $paper = strtolower((string) ($body['paper'] ?? 'A4'));

@@ -362,7 +362,7 @@ curl -sS -X POST https://pdf.example.com/api/pdf \
   -d '{"html":"<h1>Hi</h1>","paper":"A4","landscape":false,"filename":"report.pdf"}' -o report.pdf
 ```
 
-`paper` is `A4` (default) or `Letter`; `landscape` and `filename` are optional. The HTML must be self-contained (images and fonts as `data:` URIs, since Chromium has no network access) and at most 5 MB. A template's own `@page` rule overrides the default page size.
+`paper` is `A4` (default) or `Letter`; `landscape` and `filename` are optional. The HTML must be self-contained (images and fonts as `data:` URIs, since Chromium has no network access) and at most 16 MB. A template's own `@page` rule overrides the default page size.
 
 | Status | Meaning |
 |---|---|
@@ -370,7 +370,7 @@ curl -sS -X POST https://pdf.example.com/api/pdf \
 | 400 | Invalid JSON, missing `html`, or bad `paper`/`landscape` |
 | 401 | Missing or unknown token |
 | 405 | Method other than POST |
-| 413 | HTML larger than 5 MB |
+| 413 | HTML larger than 16 MB |
 | 429 | Busy after waiting 15 s for a render slot; see `Retry-After` |
 | 500 | Conversion failed (details only in the server log) |
 
