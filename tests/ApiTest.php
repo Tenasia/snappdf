@@ -38,7 +38,9 @@ class ApiTest extends TestCase
             'PDF_API_TOKENS' => 'ema-dev:abc,wdi-dev:def', 'PHP_CLI_SERVER_WORKERS' => '4'],
             self::$chromium ? ['SNAPPDF_EXECUTABLE_PATH' => self::$chromium] : [], $extraEnv);
         $demo = dirname(__DIR__) . '/demo';
-        $server = proc_open([PHP_BINARY, '-d', 'post_max_size=50M', '-d', 'memory_limit=256M', '-S', '0.0.0.0:' . $port, '-t', $demo, $demo . '/index.php'],
+        // Same PHP flags as demo/Dockerfile, so size limits behave as in the image.
+        $flags = ['-d', 'upload_max_filesize=5M', '-d', 'post_max_size=21M', '-d', 'memory_limit=256M', '-d', 'display_errors=0', '-d', 'log_errors=1'];
+        $server = proc_open([PHP_BINARY, ...$flags, '-S', '0.0.0.0:' . $port, '-t', $demo, $demo . '/index.php'],
             [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']], $pipes, null, $env);
 
         for ($i = 0; $i < 50 && !@fsockopen(self::$host, $port); $i++) {
