@@ -200,10 +200,10 @@ class Snappdf
             return;
         }
 
-        unlink($tempFile);
+        @unlink($tempFile);
 
         if ($content['type'] === 'html') {
-            unlink($content['content']);
+            @unlink($content['content']);
         }
 
         (new Filesystem())->remove($userDataDir);
@@ -262,17 +262,18 @@ class Snappdf
         // let a tainted argument such as setUrl($url) inject shell commands on Windows).
         $process = new Process($commandInput);
 
-        $process->run();
+        try {
+            $process->run();
 
-        if (!$process->isSuccessful()) {
-            throw new \Symfony\Component\Process\Exception\ProcessFailedException($process);
+            if (!$process->isSuccessful()) {
+                throw new \Symfony\Component\Process\Exception\ProcessFailedException($process);
+            }
+
+            return file_get_contents($pdf);
+        } finally {
+            // Also on failure, so a timeout or crash leaves no rendered document or browser profile behind.
+            $this->cleanup($pdf, $content, $userDataDir);
         }
-
-        $pdfContent = file_get_contents($pdf);
-
-        $this->cleanup($pdf, $content, $userDataDir);
-
-        return $pdfContent;
     }
 
     public function save(string $path): void

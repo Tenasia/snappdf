@@ -2,42 +2,66 @@
 
 namespace Test\Snappdf;
 
+use Beganovich\Snappdf\Snappdf;
 use PHPUnit\Framework\TestCase;
 
-// Drives demo/index.php through a real `php -S` server. Render tests need Chromium (SNAPPDF_EXECUTABLE_PATH).
+// Drives demo/index.php through a real `php -S` server. Render tests need Chromium (SNAPPDF_EXECUTABLE_PATH or a downloaded build).
 class ApiTest extends TestCase
 {
     private static $server;
     private static int $port;
     private static string $host;
+    private static ?string $chromium = null;
 
     public static function setUpBeforeClass(): void
     {
+        if (PHP_OS_FAMILY === 'Windows') {
+            return; // the multi-worker php -S fixture is not supported on Windows
+        }
+        try {
+            self::$chromium = (new Snappdf())->getChromiumPath();
+        } catch (\Throwable $e) {
+        }
         // The server answers 404 to loopback callers (that is Chromium), so tests must connect from a non-loopback address.
         $udp = @stream_socket_client('udp://192.0.2.1:9', $errno, $err);
         self::$host = $udp ? explode(':', stream_socket_get_name($udp, false))[0] : '127.0.0.1';
+        [self::$server, self::$port] = self::startServer([]);
+    }
+
+    private static function startServer(array $extraEnv): array
+    {
         $sock = stream_socket_server('tcp://127.0.0.1:0');
-        self::$port = (int) substr(strrchr(stream_socket_get_name($sock, false), ':'), 1);
+        $port = (int) substr(strrchr(stream_socket_get_name($sock, false), ':'), 1);
         fclose($sock);
 
         $env = array_merge(getenv(), ['DEMO_AUTH' => 'on', 'DEMO_USER' => 'u', 'DEMO_PASSWORD' => 'p',
-            'PDF_API_TOKENS' => 'ema-dev:abc,wdi-dev:def', 'PHP_CLI_SERVER_WORKERS' => '4']);
+            'PDF_API_TOKENS' => 'ema-dev:abc,wdi-dev:def', 'PHP_CLI_SERVER_WORKERS' => '4'],
+            self::$chromium ? ['SNAPPDF_EXECUTABLE_PATH' => self::$chromium] : [], $extraEnv);
         $demo = dirname(__DIR__) . '/demo';
-        self::$server = proc_open([PHP_BINARY, '-d', 'post_max_size=21M', '-S', '0.0.0.0:' . self::$port, '-t', $demo, $demo . '/index.php'],
+        $server = proc_open([PHP_BINARY, '-d', 'post_max_size=50M', '-d', 'memory_limit=256M', '-S', '0.0.0.0:' . $port, '-t', $demo, $demo . '/index.php'],
             [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']], $pipes, null, $env);
 
-        for ($i = 0; $i < 50 && !@fsockopen(self::$host, self::$port); $i++) {
+        for ($i = 0; $i < 50 && !@fsockopen(self::$host, $port); $i++) {
             usleep(100000);
         }
+
+        return [$server, $port];
+    }
+
+    private static function stopServer($server): void
+    {
+        exec('pkill -P ' . (int) proc_get_status($server)['pid'] . ' 2>/dev/null'); // server workers
+        proc_terminate($server);
     }
 
     public static function tearDownAfterClass(): void
     {
-        exec('pkill -P ' . (int) proc_get_status(self::$server)['pid'] . ' 2>/dev/null'); // server workers
-        proc_terminate(self::$server);
+        if (self::$server) {
+            self::stopServer(self::$server);
+        }
     }
 
-    private function request(string $path, string $method = 'POST', ?string $token = 'abc', $json = null): array
+    private function request(string $path, string $method = 'POST', ?string $token = 'abc', $json = null, ?int $port = null): array
     {
         $headers = ['Content-Type: application/json'];
         if ($token !== null) {
@@ -45,7 +69,7 @@ class ApiTest extends TestCase
         }
         $ctx = stream_context_create(['http' => ['method' => $method, 'header' => $headers, 'ignore_errors' => true, 'timeout' => 60,
             'content' => is_string($json) ? $json : json_encode($json)]]);
-        $body = file_get_contents('http://' . self::$host . ':' . self::$port . $path, false, $ctx);
+        $body = file_get_contents('http://' . self::$host . ':' . ($port ?? self::$port) . $path, false, $ctx);
         preg_match('#HTTP/\S+ (\d+)#', $http_response_header[0], $m);
 
         return [(int) $m[1], (string) $body, $http_response_header];
@@ -53,6 +77,9 @@ class ApiTest extends TestCase
 
     protected function setUp(): void
     {
+        if (PHP_OS_FAMILY === 'Windows') {
+            $this->markTestSkipped('The multi-worker php -S fixture is not supported on Windows.');
+        }
         if (self::$host === '127.0.0.1') {
             $this->markTestSkipped('No non-loopback network address available.');
         }
@@ -60,8 +87,8 @@ class ApiTest extends TestCase
 
     private function needsChromium(): void
     {
-        if (!is_executable((string) getenv('SNAPPDF_EXECUTABLE_PATH'))) {
-            $this->markTestSkipped('Set SNAPPDF_EXECUTABLE_PATH to a Chromium binary.');
+        if (!is_executable((string) self::$chromium)) {
+            $this->markTestSkipped('No Chromium: set SNAPPDF_EXECUTABLE_PATH or run `php snappdf download`.');
         }
     }
 
@@ -114,6 +141,94 @@ class ApiTest extends TestCase
         [$status, $body] = $this->request('/api/pdf', 'POST', 'abc', ['html' => '<img src="https://example.com/x.png"><p>ok</p>']);
         $this->assertSame(200, $status);
         $this->assertStringStartsWith('%PDF-', $body);
+    }
+
+    public function testRequestBodyWithEscapedUnicodeUnder16MbHtmlIsAccepted()
+    {
+        $this->needsChromium();
+        // ~12 MB of UTF-8 that default PHP JSON encoding expands to ~36 MB (\u00e9); kept in a comment so the render stays fast.
+        $html = '<p>ok</p><!--' . str_repeat('é', 6 * 1024 * 1024) . '-->';
+        [$status, $body] = $this->request('/api/pdf', 'POST', 'abc', json_encode(['html' => $html]));
+        $this->assertSame(200, $status);
+        $this->assertStringStartsWith('%PDF-', $body);
+    }
+
+    public function testExcessConcurrentRequestsGet429WithoutStallingRenders()
+    {
+        $this->needsChromium();
+        $mh = curl_multi_init();
+        $handles = [];
+        for ($i = 0; $i < 8; $i++) {
+            $ch = curl_init('http://' . self::$host . ':' . self::$port . '/api/pdf');
+            curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_HEADER => true, CURLOPT_TIMEOUT => 60,
+                CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Authorization: Bearer abc'],
+                CURLOPT_POSTFIELDS => json_encode(['html' => "<h1>Job {$i}</h1>"])]);
+            curl_multi_add_handle($mh, $ch);
+            $handles[] = $ch;
+        }
+        $start = microtime(true);
+        do {
+            curl_multi_exec($mh, $running);
+            curl_multi_select($mh, 1);
+        } while ($running > 0);
+        $elapsed = microtime(true) - $start;
+
+        $ok = 0;
+        foreach ($handles as $ch) {
+            $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $raw = curl_multi_getcontent($ch);
+            $body = substr($raw, curl_getinfo($ch, CURLINFO_HEADER_SIZE));
+            $this->assertContains($status, [200, 429], "unexpected status {$status}");
+            if ($status === 200) {
+                $this->assertStringStartsWith('%PDF-', $body);
+                $ok++;
+            } else {
+                $this->assertMatchesRegularExpression('/^Retry-After: \d+/mi', $raw);
+            }
+            curl_multi_remove_handle($mh, $ch);
+        }
+        curl_multi_close($mh);
+
+        $this->assertGreaterThanOrEqual(1, $ok);
+        // Waiting requests used to hold every worker, so renders stalled until the 15 s wait ran out.
+        $this->assertLessThan(12, $elapsed);
+    }
+
+    public function testRendererMakesNoOutboundRequests()
+    {
+        $this->needsChromium();
+        $tcp = stream_socket_server('tcp://' . self::$host . ':0');
+        $tcpPort = (int) substr(strrchr(stream_socket_get_name($tcp, false), ':'), 1);
+        $udp = stream_socket_server('udp://' . self::$host . ':0', $errno, $err, STREAM_SERVER_BIND);
+        $udpPort = (int) substr(strrchr(stream_socket_get_name($udp, false), ':'), 1);
+        stream_set_blocking($tcp, false);
+        stream_set_blocking($udp, false);
+
+        $t = 'http://' . self::$host . ':' . $tcpPort;
+        $html = "<link rel=\"stylesheet\" href=\"{$t}/a.css\"><img src=\"{$t}/b.png\"><iframe src=\"{$t}/c\"></iframe>"
+            . "<script>fetch('{$t}/d'); new WebSocket('ws://" . self::$host . ":{$tcpPort}/e');"
+            . "var pc = new RTCPeerConnection({iceServers: [{urls: 'stun:" . self::$host . ":{$udpPort}'}]});"
+            . "pc.createDataChannel('x'); pc.createOffer().then(function (o) { return pc.setLocalDescription(o); });</script><p>ok</p>";
+        [$status] = $this->request('/api/pdf', 'POST', 'abc', ['html' => $html]);
+        usleep(500000);
+
+        $this->assertSame(200, $status);
+        $this->assertFalse(@stream_socket_accept($tcp, 0), 'the renderer opened a TCP connection');
+        $this->assertSame('', (string) @stream_socket_recvfrom($udp, 1500), 'the renderer sent a UDP packet');
+        fclose($tcp);
+        fclose($udp);
+    }
+
+    public function testExecutableArgumentsOverrideIsRefused()
+    {
+        // SNAPPDF_EXECUTABLE_ARGUMENTS replaces the library's whole argument list, including the network block.
+        [$server, $port] = self::startServer(['SNAPPDF_EXECUTABLE_ARGUMENTS' => '--headless']);
+        try {
+            [$status] = $this->request('/api/pdf', 'POST', 'abc', ['html' => '<p>x</p>'], $port);
+            $this->assertSame(500, $status);
+        } finally {
+            self::stopServer($server);
+        }
     }
 
     public function testFormStillAsksForBasicAuth()

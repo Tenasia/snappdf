@@ -362,7 +362,7 @@ curl -sS -X POST https://pdf.example.com/api/pdf \
   -d '{"html":"<h1>Hi</h1>","paper":"A4","landscape":false,"filename":"report.pdf"}' -o report.pdf
 ```
 
-`paper` is `A4` (default) or `Letter`; `landscape` and `filename` are optional. The HTML must be self-contained (images and fonts as `data:` URIs, since Chromium has no network access) and at most 16 MB. A template's own `@page` rule overrides the default page size.
+`paper` is `A4` (default) or `Letter`; `landscape` and `filename` are optional. The HTML must be self-contained (images and fonts as `data:` URIs, since Chromium has no network access) and at most 16 MB; the request body may be up to 49 MB, because default JSON escaping can triple non-ASCII text. API documents are served with `Content-Security-Policy: script-src 'none'`, so scripts never run (WebRTC would otherwise bypass the network block). A template's own `@page` rule overrides the default page size.
 
 | Status | Meaning |
 |---|---|
@@ -370,8 +370,8 @@ curl -sS -X POST https://pdf.example.com/api/pdf \
 | 400 | Invalid JSON, missing `html`, or bad `paper`/`landscape` |
 | 401 | Missing or unknown token |
 | 405 | Method other than POST |
-| 413 | HTML larger than 16 MB |
-| 429 | Busy after waiting 15 s for a render slot; see `Retry-After` |
+| 413 | HTML larger than 16 MB, or request body larger than 49 MB |
+| 429 | Both render slots busy; retry after `Retry-After` seconds |
 | 500 | Conversion failed (details only in the server log) |
 
 ## Testing

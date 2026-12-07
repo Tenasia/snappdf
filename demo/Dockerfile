@@ -22,4 +22,4 @@ RUN useradd --create-home app
 USER app
 
 EXPOSE 8080
-CMD ["php", "-d", "upload_max_filesize=5M", "-d", "post_max_size=21M", "-S", "0.0.0.0:8080", "-t", "demo", "demo/index.php"]
+CMD ["php", "-d", "upload_max_filesize=5M", "-d", "post_max_size=50M", "-d", "memory_limit=256M", "-S", "0.0.0.0:8080", "-t", "demo", "demo/index.php"]

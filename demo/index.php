@@ -11,6 +11,8 @@ use Beganovich\Snappdf\Snappdf;
 
 const MAX_HTML_BYTES = 5 * 1024 * 1024;
 const MAX_API_HTML_BYTES = 16 * 1024 * 1024; // reports inline their images as data: URIs (fcg is ~9 MB)
+// Default PHP JSON escaping can triple non-ASCII text (\u00e9), so the request body may be up to 3x the HTML.
+const MAX_API_BODY_BYTES = 3 * MAX_API_HTML_BYTES + 1024 * 1024;
 const MAX_CONCURRENT_RENDERS = 2;
 const RATE_LIMIT = 10;      // renders per client...
 const RATE_WINDOW = 600;    // ...per this many seconds
@@ -68,15 +70,22 @@ function take_render_slot()
 // Renders $html to PDF bytes. $pageCss is injected at the top of <head>, so a later @page rule in the document still wins.
 // Served over http (not file://) so the page cannot embed local files such as /proc/self/environ. Every
 // other request goes to a dead proxy, so the page cannot reach the internet or other services on the host network.
-function render_pdf(string $html, string $pageCss): string
+function render_pdf(string $html, string $pageCss, bool $scripts = true): string
 {
+    // This variable replaces the library's whole argument list, which would drop the network block below.
+    if (getenv('SNAPPDF_EXECUTABLE_ARGUMENTS')) {
+        throw new RuntimeException('SNAPPDF_EXECUTABLE_ARGUMENTS is set; refusing to render without the network block.');
+    }
+
     $style = "<style>{$pageCss}</style>";
     $html = preg_match('/<head\b[^>]*>/i', $html)
         ? preg_replace('/<head\b[^>]*>/i', '$0' . $style, $html, 1)
         : preg_replace('/^(\s*<!doctype[^>]*>)?/i', '$1' . $style, $html, 1);
 
     $token = bin2hex(random_bytes(16));
-    $doc = sys_get_temp_dir() . "/snappdf-doc-{$token}.html";
+    // A .noscript document is served with a CSP that blocks all scripts: WebRTC (STUN/TURN over UDP)
+    // ignores the proxy, so scripts are the one way a page could still reach the network.
+    $doc = sys_get_temp_dir() . "/snappdf-doc-{$token}" . ($scripts ? '' : '.noscript') . '.html';
     file_put_contents($doc, $html);
     $port = (int) $_SERVER['SERVER_PORT'];
 
@@ -132,20 +141,25 @@ function handle_api(): never
         api_reply(401, 'Unauthorized.');
     }
 
-    // JSON escaping adds some overhead. PHP discards bodies over post_max_size, so check the declared length first.
-    $maxBody = MAX_API_HTML_BYTES + 4 * 1024 * 1024;
-    if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > $maxBody) {
-        api_reply(413, 'HTML is larger than 16 MB.');
+    // PHP discards bodies over post_max_size, so check the declared length before reading.
+    if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > MAX_API_BODY_BYTES) {
+        api_reply(413, sprintf('Request body is larger than %d MB.', MAX_API_BODY_BYTES / 1024 / 1024));
     }
-    $input = fopen('php://input', 'r');
-    $raw = stream_get_contents($input, $maxBody);
+
+    // Answer 429 at once when both slots are busy: a waiting request would hold a PHP worker
+    // that Chromium needs to fetch /_doc, stalling the renders in progress. Callers retry.
+    if (!($slot = take_render_slot())) {
+        api_reply(429, 'The PDF maker is busy. Try again shortly.', ['Retry-After: 2']);
+    }
+
+    $raw = stream_get_contents(fopen('php://input', 'r'), MAX_API_BODY_BYTES);
     $body = json_decode($raw === false ? '' : $raw, true);
     $html = is_array($body) ? ($body['html'] ?? null) : null;
     if (!is_string($html) || trim($html) === '') {
         api_reply(400, 'Send JSON with a non-empty "html" string.');
     }
     if (strlen($html) > MAX_API_HTML_BYTES) {
-        api_reply(413, 'HTML is larger than 16 MB.');
+        api_reply(413, sprintf('HTML is larger than %d MB.', MAX_API_HTML_BYTES / 1024 / 1024));
     }
 
     $paper = strtolower((string) ($body['paper'] ?? 'A4'));
@@ -155,18 +169,10 @@ function handle_api(): never
     }
     $filename = substr(preg_replace('/[^A-Za-z0-9._-]/', '', (string) ($body['filename'] ?? '')), 0, 100) ?: 'document.pdf';
 
-    // Server jobs queue briefly for a slot instead of failing.
-    $deadline = microtime(true) + 15;
-    while (!($slot = take_render_slot())) {
-        if (microtime(true) >= $deadline) {
-            api_reply(429, 'The PDF maker is busy. Try again shortly.', ['Retry-After: 5']);
-        }
-        usleep(250000);
-    }
-
     $start = microtime(true);
     try {
-        $pdf = render_pdf($html, '@page { size: ' . ($paper === 'a4' ? 'A4' : 'Letter') . ($landscape ? ' landscape' : ' portrait') . '; margin: 0 }');
+        // Reports need no JavaScript (dompdf never ran it), so API documents get the no-script policy.
+        $pdf = render_pdf($html, '@page { size: ' . ($paper === 'a4' ? 'A4' : 'Letter') . ($landscape ? ' landscape' : ' portrait') . '; margin: 0 }', false);
     } catch (Throwable $e) {
         error_log("pdf api: {$name} failed: " . $e->getMessage());
         api_reply(500, 'Conversion failed.');
@@ -184,9 +190,14 @@ function handle_api(): never
 // Chromium fetches the document from this server over loopback (no credentials), by one-time token.
 if (preg_match('#^/_doc/([a-f0-9]{32})$#', parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH), $m)) {
     $doc = sys_get_temp_dir() . "/snappdf-doc-{$m[1]}.html";
-    if ($_SERVER['REMOTE_ADDR'] !== '127.0.0.1' || !is_file($doc)) {
+    $noscript = sys_get_temp_dir() . "/snappdf-doc-{$m[1]}.noscript.html";
+    if ($_SERVER['REMOTE_ADDR'] !== '127.0.0.1' || (!is_file($doc) && !is_file($noscript))) {
         http_response_code(404);
         exit;
+    }
+    if (is_file($noscript)) {
+        $doc = $noscript;
+        header("Content-Security-Policy: script-src 'none'");
     }
     header('Content-Type: text/html; charset=utf-8');
     readfile($doc);

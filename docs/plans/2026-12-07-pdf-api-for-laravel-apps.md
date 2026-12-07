@@ -18,7 +18,7 @@ The 5 Laravel apps make their assessment PDFs with dompdf. Switch them to headle
 ### The PDF service (this repo, `Tenasia/snappdf`)
 - `demo/index.php` (384 lines) is a single PHP file run by `php -S` (`demo/Dockerfile`, PHP 8.4 + Debian `chromium`).
 - What it does now: basic auth (`DEMO_AUTH`, `DEMO_USER`, `DEMO_PASSWORD`), 5 MB HTML limit, 10 renders per IP per 10 minutes, 2 concurrent renders (file locks).
-- Rendering: the HTML is written to a temp file and served to Chromium over loopback at `/_doc/<token>`. **All other network access from Chromium is blocked** by a dead proxy (`--proxy-server=127.0.0.1:9`). **Keep this.** It is what stops a rendered page from reaching other services on the VPS. As a result, every image and font must be inside the HTML as a `data:` URI.
+- Rendering: the HTML is written to a temp file and served to Chromium over loopback at `/_doc/<token>`. API documents also get `Content-Security-Policy: script-src 'none'`, because WebRTC can send UDP past the proxy. **All other network access from Chromium is blocked** by a dead proxy (`--proxy-server=127.0.0.1:9`). **Keep this.** It is what stops a rendered page from reaching other services on the VPS. As a result, every image and font must be inside the HTML as a `data:` URI.
 - It injects `@page { margin: 0 }` at the top of `<head>`, so a template's own `@page` rule still wins.
 - Production: the Misquillaci CRM VPS (2 cores, shared with the CRM). `/opt/snappdf/compose.yml` sets the container to 1 CPU, 768 MB and 512 pids. Env lives in `/opt/snappdf/.env`. Caddy proxies `pdf.misquillaci.com` to `snappdf-demo:8080`.
 - **A push to `master` is live within 5 minutes** (cron runs `/opt/snappdf/deploy.sh`). Never push unreviewed work to `master`.
@@ -67,7 +67,7 @@ Content-Type: application/json
 200  application/pdf  (bytes)
 400  invalid JSON / missing html / bad paper value      text/plain error
 401  missing or unknown token                           (no WWW-Authenticate header)
-413  html larger than 5 MB
+413  html larger than 16 MB, or request body larger than 49 MB
 429  busy; Retry-After header
 500  conversion failed (details only in error_log, never in the response)
 ```
@@ -75,10 +75,10 @@ Content-Type: application/json
 Steps:
 1. **Route before basic auth.** Handle `/api/pdf` right after the loopback checks and before the `DEMO_AUTH` block, so API callers never get a basic-auth challenge. Any other method on `/api/pdf` → 405.
 2. **Tokens:** env `PDF_API_TOKENS="ema-dev:<token>,ema-prod:<token>,..."`. Parse it into name → token and compare every entry with `hash_equals`. If the env is empty or missing, the API answers 401 to everything. Log the token **name** (never the token) with each render: `error_log("pdf api: {$name} {$bytes}B {$ms}ms")`.
-3. **Limits:** keep the 5 MB cap. Don't apply the per-IP rate limit to valid tokens (all 5 apps share one IP). Do apply the same `MAX_CONCURRENT_RENDERS` slots, but **wait up to 15 s** for a free slot (retry `take_render_slot()` every 250 ms) before answering 429 with `Retry-After: 5`. Server jobs should queue briefly rather than fail.
+3. **Limits:** 16 MB HTML (fcg's report is about 9 MB with inlined images) and a 49 MB request body (JSON escaping can triple non-ASCII text); the web form keeps 5 MB. Don't apply the per-IP rate limit to valid tokens (all 5 apps share one IP). Apply the same `MAX_CONCURRENT_RENDERS` slots and answer 429 with `Retry-After: 2` **at once** when both are busy (Codex review: a waiting request holds a PHP worker that Chromium needs to fetch `/_doc`). The Laravel client retries, then falls back to dompdf.
 4. **Rendering:** reuse the existing render path (temp doc served over `/_doc/<token>`, dead proxy, cleanup in `finally`). Move it into a function such as `render_pdf(string $html, string $pageCss): string` that both the form and the API call, so there's one copy. Default CSS for the API: `@page { size: A4 portrait; margin: 0 }` (or `Letter` / `landscape` from the request), injected the way the form injects its CSS, so a template's own `@page` still wins. Chromium's default paper is Letter; dompdf calls here used `setPaper('a4')`, so A4 is the right default.
 5. **Filename:** keep only `[A-Za-z0-9._-]`, max 100 chars, default `document.pdf`.
-6. **Tests:** add `tests/ApiTest.php`, or a shell script `demo/test-api.sh` run against `docker run` of the image if PHPUnit can't drive the `php -S` script easily. Cover: no token → 401; wrong token → 401; empty html → 400; >5 MB → 413; valid → 200 with body starting `%PDF-`; `paper=Letter` works; the form at `/` still asks for basic auth when `DEMO_AUTH` is on; a page with `<img src="https://example.com/x.png">` still renders (blocked request, no hang).
+6. **Tests:** add `tests/ApiTest.php`, or a shell script `demo/test-api.sh` run against `docker run` of the image if PHPUnit can't drive the `php -S` script easily. Cover: no token → 401; wrong token → 401; empty html → 400; >16 MB → 413; valid → 200 with body starting `%PDF-`; `paper=Letter` works; the form at `/` still asks for basic auth when `DEMO_AUTH` is on; a page with `<img src="https://example.com/x.png">` still renders (blocked request, no hang).
 7. **Docs:** add an "HTTP API" section to `README.md` and `PDF_API_TOKENS=` to the env example, if there is one.
 8. Run locally: `docker build -f demo/Dockerfile -t snappdf-demo . && docker run --rm -p 8080:8080 -e DEMO_AUTH=off -e PDF_API_TOKENS=test:abc snappdf-demo`, then `curl -sS -X POST localhost:8080/api/pdf -H 'Authorization: Bearer abc' -H 'Content-Type: application/json' -d '{"html":"<h1>Hi</h1>"}' -o /tmp/t.pdf`.
 9. Open a PR to `master`. **Stop and ask John to review it.** Merging deploys within 5 minutes.
@@ -165,7 +165,7 @@ Repo-specific notes:
 - Never put tokens, `.env` contents or participant data in git, PRs, logs or screenshots. Use fake data for the visual checks.
 - Production servers (both VPSs): reading is fine. Before any write (env edits, restarts, deploys), show John the exact command and wait for his yes; one yes covers one change.
 - Feature branch per repo → merge to `dev` for staging → PR to `main`. No force-pushes, no `git add .`, no direct commits to `main`/`master`.
-- Never remove the dead-proxy network block, the `/_doc` loopback-only check or the 5 MB cap in the service.
+- Never remove the dead-proxy network block, the `/_doc` loopback-only check, the no-script policy on API documents or the size caps in the service.
 - Out of scope (ask John first): removing `barryvdh/laravel-dompdf`, redesigning templates, async/queued PDF jobs, URL-to-PDF in the API.
 
 ## Done checklist
