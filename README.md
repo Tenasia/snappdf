@@ -350,6 +350,30 @@ $pdf = $snappdf
 
 For more complex headless browser operations, use [Spatie's Browsershot](https://github.com/spatie/browsershot). snappdf is intentionally minimal — it only does PDFs and doesn't require Node.js.
 
+## HTTP API (demo server)
+
+The demo server (`demo/index.php`) also exposes `POST /api/pdf` for server-to-server use. It skips the web form's basic auth and uses one bearer token per caller instead.
+
+Set the tokens in the server environment as `PDF_API_TOKENS="ema-dev:<token>,ema-prod:<token>"` (name:token pairs). With the variable empty or missing, every API call gets 401. Remove a pair to revoke that caller.
+
+```bash
+curl -sS -X POST https://pdf.example.com/api/pdf \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
+  -d '{"html":"<h1>Hi</h1>","paper":"A4","landscape":false,"filename":"report.pdf"}' -o report.pdf
+```
+
+`paper` is `A4` (default) or `Letter`; `landscape` and `filename` are optional. The HTML must be self-contained (images and fonts as `data:` URIs, since Chromium has no network access) and at most 5 MB. A template's own `@page` rule overrides the default page size.
+
+| Status | Meaning |
+|---|---|
+| 200 | PDF bytes (`application/pdf`) |
+| 400 | Invalid JSON, missing `html`, or bad `paper`/`landscape` |
+| 401 | Missing or unknown token |
+| 405 | Method other than POST |
+| 413 | HTML larger than 5 MB |
+| 429 | Busy after waiting 15 s for a render slot; see `Retry-After` |
+| 500 | Conversion failed (details only in the server log) |
+
 ## Testing
 
 ```bash

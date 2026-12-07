@@ -16,7 +16,7 @@ COPY demo ./demo
 
 ENV SNAPPDF_EXECUTABLE_PATH=/usr/bin/chromium \
     SNAPPDF_SKIP_DOWNLOAD=true \
-    PHP_CLI_SERVER_WORKERS=4
+    PHP_CLI_SERVER_WORKERS=8
 
 RUN useradd --create-home app
 USER app
