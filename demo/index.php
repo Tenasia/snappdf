@@ -11,8 +11,9 @@ use Beganovich\Snappdf\Snappdf;
 
 const MAX_HTML_BYTES = 5 * 1024 * 1024;
 const MAX_API_HTML_BYTES = 16 * 1024 * 1024; // reports inline their images as data: URIs (fcg is ~9 MB)
-// Default PHP JSON escaping can triple non-ASCII text (\u00e9), so the request body may be up to 3x the HTML.
-const MAX_API_BODY_BYTES = 3 * MAX_API_HTML_BYTES + 1024 * 1024;
+// Callers send compact JSON (unescaped slashes and Unicode), so the body is close to the HTML size.
+// Caddy enforces the same limit before the request reaches PHP, which buffers whole bodies.
+const MAX_API_BODY_BYTES = 20 * 1024 * 1024;
 const MAX_CONCURRENT_RENDERS = 2;
 const RATE_LIMIT = 10;      // renders per client...
 const RATE_WINDOW = 600;    // ...per this many seconds
@@ -70,7 +71,7 @@ function take_render_slot()
 // Renders $html to PDF bytes. $pageCss is injected at the top of <head>, so a later @page rule in the document still wins.
 // Served over http (not file://) so the page cannot embed local files such as /proc/self/environ. Every
 // other request goes to a dead proxy, so the page cannot reach the internet or other services on the host network.
-function render_pdf(string $html, string $pageCss, bool $scripts = true): string
+function render_pdf(string $html, string $pageCss): string
 {
     // This variable replaces the library's whole argument list, which would drop the network block below.
     if (getenv('SNAPPDF_EXECUTABLE_ARGUMENTS')) {
@@ -83,9 +84,7 @@ function render_pdf(string $html, string $pageCss, bool $scripts = true): string
         : preg_replace('/^(\s*<!doctype[^>]*>)?/i', '$1' . $style, $html, 1);
 
     $token = bin2hex(random_bytes(16));
-    // A .noscript document is served with a CSP that blocks all scripts: WebRTC (STUN/TURN over UDP)
-    // ignores the proxy, so scripts are the one way a page could still reach the network.
-    $doc = sys_get_temp_dir() . "/snappdf-doc-{$token}" . ($scripts ? '' : '.noscript') . '.html';
+    $doc = sys_get_temp_dir() . "/snappdf-doc-{$token}.html";
     file_put_contents($doc, $html);
     $port = (int) $_SERVER['SERVER_PORT'];
 
@@ -171,8 +170,7 @@ function handle_api(): never
 
     $start = microtime(true);
     try {
-        // Reports need no JavaScript (dompdf never ran it), so API documents get the no-script policy.
-        $pdf = render_pdf($html, '@page { size: ' . ($paper === 'a4' ? 'A4' : 'Letter') . ($landscape ? ' landscape' : ' portrait') . '; margin: 0 }', false);
+        $pdf = render_pdf($html, '@page { size: ' . ($paper === 'a4' ? 'A4' : 'Letter') . ($landscape ? ' landscape' : ' portrait') . '; margin: 0 }');
     } catch (Throwable $e) {
         error_log("pdf api: {$name} failed: " . $e->getMessage());
         api_reply(500, 'Conversion failed.');
@@ -190,15 +188,13 @@ function handle_api(): never
 // Chromium fetches the document from this server over loopback (no credentials), by one-time token.
 if (preg_match('#^/_doc/([a-f0-9]{32})$#', parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH), $m)) {
     $doc = sys_get_temp_dir() . "/snappdf-doc-{$m[1]}.html";
-    $noscript = sys_get_temp_dir() . "/snappdf-doc-{$m[1]}.noscript.html";
-    if ($_SERVER['REMOTE_ADDR'] !== '127.0.0.1' || (!is_file($doc) && !is_file($noscript))) {
+    if ($_SERVER['REMOTE_ADDR'] !== '127.0.0.1' || !is_file($doc)) {
         http_response_code(404);
         exit;
     }
-    if (is_file($noscript)) {
-        $doc = $noscript;
-        header("Content-Security-Policy: script-src 'none'");
-    }
+    // No scripts in any rendered document: WebRTC (STUN/TURN over UDP) ignores the proxy, so scripts
+    // are the one way a page could still reach the network. A response header can't be loosened by the page.
+    header("Content-Security-Policy: script-src 'none'");
     header('Content-Type: text/html; charset=utf-8');
     readfile($doc);
     exit;

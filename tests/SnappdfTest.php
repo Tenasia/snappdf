@@ -91,6 +91,26 @@ class SnappdfTest extends TestCase
         $this->assertSame([], array_values(array_diff(glob($pattern, GLOB_BRACE), $before)));
     }
 
+    public function testNoTemporaryFilesWhenChromiumIsMissing()
+    {
+        $pattern = sys_get_temp_dir() . '/{pdf_*.pdf,html_*.html,snappdf_*}';
+        $before = glob($pattern, GLOB_BRACE);
+        $snappdf = new class extends Snappdf {
+            public function getChromiumPath(): string
+            {
+                throw new \Beganovich\Snappdf\Exception\BinaryNotFound('missing');
+            }
+        };
+
+        try {
+            $snappdf->setHtml('<h1>Hello</h1>')->generate();
+            $this->fail('generate() should throw when the browser is missing.');
+        } catch (\Beganovich\Snappdf\Exception\BinaryNotFound $e) {
+        }
+
+        $this->assertSame([], array_values(array_diff(glob($pattern, GLOB_BRACE), $before)));
+    }
+
     public function testSaveMethod()
     {
         $output = dirname(__FILE__, 2) . '/example.pdf';

@@ -18,7 +18,7 @@ The 5 Laravel apps make their assessment PDFs with dompdf. Switch them to headle
 ### The PDF service (this repo, `Tenasia/snappdf`)
 - `demo/index.php` (384 lines) is a single PHP file run by `php -S` (`demo/Dockerfile`, PHP 8.4 + Debian `chromium`).
 - What it does now: basic auth (`DEMO_AUTH`, `DEMO_USER`, `DEMO_PASSWORD`), 5 MB HTML limit, 10 renders per IP per 10 minutes, 2 concurrent renders (file locks).
-- Rendering: the HTML is written to a temp file and served to Chromium over loopback at `/_doc/<token>`. API documents also get `Content-Security-Policy: script-src 'none'`, because WebRTC can send UDP past the proxy. **All other network access from Chromium is blocked** by a dead proxy (`--proxy-server=127.0.0.1:9`). **Keep this.** It is what stops a rendered page from reaching other services on the VPS. As a result, every image and font must be inside the HTML as a `data:` URI.
+- Rendering: the HTML is written to a temp file and served to Chromium over loopback at `/_doc/<token>`. Every rendered document gets `Content-Security-Policy: script-src 'none'`, because WebRTC can send UDP past the proxy, and the `snappdf` Docker network is `internal` (no outbound route). **All other network access from Chromium is blocked** by a dead proxy (`--proxy-server=127.0.0.1:9`). **Keep this.** It is what stops a rendered page from reaching other services on the VPS. As a result, every image and font must be inside the HTML as a `data:` URI.
 - It injects `@page { margin: 0 }` at the top of `<head>`, so a template's own `@page` rule still wins.
 - Production: the Misquillaci CRM VPS (2 cores, shared with the CRM). `/opt/snappdf/compose.yml` sets the container to 1 CPU, 768 MB and 512 pids. Env lives in `/opt/snappdf/.env`. Caddy proxies `pdf.misquillaci.com` to `snappdf-demo:8080`.
 - **A push to `master` is live within 5 minutes** (cron runs `/opt/snappdf/deploy.sh`). Never push unreviewed work to `master`.
@@ -67,7 +67,7 @@ Content-Type: application/json
 200  application/pdf  (bytes)
 400  invalid JSON / missing html / bad paper value      text/plain error
 401  missing or unknown token                           (no WWW-Authenticate header)
-413  html larger than 16 MB, or request body larger than 49 MB
+413  html larger than 16 MB, or request body larger than 20 MB
 429  busy; Retry-After header
 500  conversion failed (details only in error_log, never in the response)
 ```
@@ -75,7 +75,7 @@ Content-Type: application/json
 Steps:
 1. **Route before basic auth.** Handle `/api/pdf` right after the loopback checks and before the `DEMO_AUTH` block, so API callers never get a basic-auth challenge. Any other method on `/api/pdf` → 405.
 2. **Tokens:** env `PDF_API_TOKENS="ema-dev:<token>,ema-prod:<token>,..."`. Parse it into name → token and compare every entry with `hash_equals`. If the env is empty or missing, the API answers 401 to everything. Log the token **name** (never the token) with each render: `error_log("pdf api: {$name} {$bytes}B {$ms}ms")`.
-3. **Limits:** 16 MB HTML (fcg's report is about 9 MB with inlined images) and a 49 MB request body (JSON escaping can triple non-ASCII text); the web form keeps 5 MB. Don't apply the per-IP rate limit to valid tokens (all 5 apps share one IP). Apply the same `MAX_CONCURRENT_RENDERS` slots and answer 429 with `Retry-After: 2` **at once** when both are busy (Codex review: a waiting request holds a PHP worker that Chromium needs to fetch `/_doc`). The Laravel client retries, then falls back to dompdf.
+3. **Limits:** 16 MB HTML (fcg's report is about 9 MB with inlined images) and a 20 MB request body; callers send compact JSON (`JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE`) and Caddy enforces the body limit before PHP buffers it. The web form keeps 5 MB. Don't apply the per-IP rate limit to valid tokens (all 5 apps share one IP). Apply the same `MAX_CONCURRENT_RENDERS` slots and answer 429 with `Retry-After: 2` **at once** when both are busy (Codex review: a waiting request holds a PHP worker that Chromium needs to fetch `/_doc`). The Laravel client retries, then falls back to dompdf.
 4. **Rendering:** reuse the existing render path (temp doc served over `/_doc/<token>`, dead proxy, cleanup in `finally`). Move it into a function such as `render_pdf(string $html, string $pageCss): string` that both the form and the API call, so there's one copy. Default CSS for the API: `@page { size: A4 portrait; margin: 0 }` (or `Letter` / `landscape` from the request), injected the way the form injects its CSS, so a template's own `@page` still wins. Chromium's default paper is Letter; dompdf calls here used `setPaper('a4')`, so A4 is the right default.
 5. **Filename:** keep only `[A-Za-z0-9._-]`, max 100 chars, default `document.pdf`.
 6. **Tests:** add `tests/ApiTest.php`, or a shell script `demo/test-api.sh` run against `docker run` of the image if PHPUnit can't drive the `php -S` script easily. Cover: no token → 401; wrong token → 401; empty html → 400; >16 MB → 413; valid → 200 with body starting `%PDF-`; `paper=Letter` works; the form at `/` still asks for basic auth when `DEMO_AUTH` is on; a page with `<img src="https://example.com/x.png">` still renders (blocked request, no hang).
@@ -114,7 +114,7 @@ Behaviour of `render()`:
 2. `driver === 'chromium'`:
    - `$html = view($view, $data)->render();`
    - `$html = $this->inlineLocalAssets($html);` (below)
-   - `Http::withToken(token)->timeout(timeout)->retry(2, 2000, fn ($e) => $e instanceof ConnectionException || ($e->response?->status() === 429), throw: false)->post(url, ['html' => $html, 'paper' => $paper, 'landscape' => $landscape])`
+   - `Http::withToken(token)->timeout(timeout)->retry(2, 2000, fn ($e) => $e instanceof ConnectionException || ($e->response?->status() === 429), throw: false)->withBody(json_encode(['html' => $html, 'paper' => $paper, 'landscape' => $landscape], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), 'application/json')->post(url)` (compact JSON keeps the body under the service's 20 MB limit)
    - Success means status 200 and a body that starts with `%PDF-`. Return the body.
    - Anything else → `Log::warning('pdf service failed, falling back to dompdf', ['status' => ..., 'view' => $view])` (never log the token or the HTML), then return the dompdf output (D4).
 3. **`inlineLocalAssets(string $html)`**: for every `src="..."`, `src='...'`, `url('...')` and `url("...")` whose value is an absolute path under `public_path()` or `storage_path()`, replace it with `data:<mime>;base64,...`. Use `realpath()` and check that the result still starts with `public_path()` or `storage_path()` (no `..` escapes). Mime comes from the extension (`png`, `jpg`/`jpeg`, `gif`, `svg` → `image/svg+xml`, `webp`, `ttf` → `font/ttf`, `otf` → `font/otf`, `woff`, `woff2`). Leave any other value untouched: `data:`, `http(s):` (that one won't load; log it once at debug level). Templates then need no edits for assets.

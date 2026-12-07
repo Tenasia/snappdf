@@ -362,7 +362,7 @@ curl -sS -X POST https://pdf.example.com/api/pdf \
   -d '{"html":"<h1>Hi</h1>","paper":"A4","landscape":false,"filename":"report.pdf"}' -o report.pdf
 ```
 
-`paper` is `A4` (default) or `Letter`; `landscape` and `filename` are optional. The HTML must be self-contained (images and fonts as `data:` URIs, since Chromium has no network access) and at most 16 MB; the request body may be up to 49 MB, because default JSON escaping can triple non-ASCII text. API documents are served with `Content-Security-Policy: script-src 'none'`, so scripts never run (WebRTC would otherwise bypass the network block). A template's own `@page` rule overrides the default page size.
+`paper` is `A4` (default) or `Letter`; `landscape` and `filename` are optional. The HTML must be self-contained (images and fonts as `data:` URIs, since Chromium has no network access) and at most 16 MB. Send compact JSON (unescaped slashes and Unicode, e.g. PHP's `JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE`): the request body may be at most 20 MB, and the reverse proxy should enforce that limit too, because PHP's built-in server buffers whole bodies before the script runs. Every rendered document (API and form) is served with `Content-Security-Policy: script-src 'none'`, so scripts never run (WebRTC would otherwise bypass the network block); run the container on a network with no outbound route as well. A template's own `@page` rule overrides the default page size.
 
 | Status | Meaning |
 |---|---|
@@ -370,7 +370,7 @@ curl -sS -X POST https://pdf.example.com/api/pdf \
 | 400 | Invalid JSON, missing `html`, or bad `paper`/`landscape` |
 | 401 | Missing or unknown token |
 | 405 | Method other than POST |
-| 413 | HTML larger than 16 MB, or request body larger than 49 MB |
+| 413 | HTML larger than 16 MB, or request body larger than 20 MB |
 | 429 | Both render slots busy; retry after `Retry-After` seconds |
 | 500 | Conversion failed (details only in the server log) |
 

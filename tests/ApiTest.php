@@ -143,14 +143,19 @@ class ApiTest extends TestCase
         $this->assertStringStartsWith('%PDF-', $body);
     }
 
-    public function testRequestBodyWithEscapedUnicodeUnder16MbHtmlIsAccepted()
+    public function testCompactJsonNearTheHtmlCapIsAcceptedAndOversizedBodyIs413()
     {
         $this->needsChromium();
-        // ~12 MB of UTF-8 that default PHP JSON encoding expands to ~36 MB (\u00e9); kept in a comment so the render stays fast.
+        // ~12 MB of UTF-8, kept in a comment so the render stays fast. Compact JSON keeps the body near that size...
         $html = '<p>ok</p><!--' . str_repeat('é', 6 * 1024 * 1024) . '-->';
-        [$status, $body] = $this->request('/api/pdf', 'POST', 'abc', json_encode(['html' => $html]));
+        [$status, $body] = $this->request('/api/pdf', 'POST', 'abc', json_encode(['html' => $html], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
         $this->assertSame(200, $status);
         $this->assertStringStartsWith('%PDF-', $body);
+
+        // ...while default escaping (\u00e9) triples it past the 20 MB body cap, and the error names that limit.
+        [$status, $body] = $this->request('/api/pdf', 'POST', 'abc', json_encode(['html' => $html]));
+        $this->assertSame(413, $status);
+        $this->assertStringContainsString('Request body', $body);
     }
 
     public function testExcessConcurrentRequestsGet429WithoutStallingRenders()
@@ -194,7 +199,13 @@ class ApiTest extends TestCase
         $this->assertLessThan(12, $elapsed);
     }
 
-    public function testRendererMakesNoOutboundRequests()
+    public static function entryPoints(): array
+    {
+        return ['api' => ['api'], 'form' => ['form']];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('entryPoints')]
+    public function testRendererMakesNoOutboundRequests(string $entry)
     {
         $this->needsChromium();
         $tcp = stream_socket_server('tcp://' . self::$host . ':0');
@@ -209,7 +220,16 @@ class ApiTest extends TestCase
             . "<script>fetch('{$t}/d'); new WebSocket('ws://" . self::$host . ":{$tcpPort}/e');"
             . "var pc = new RTCPeerConnection({iceServers: [{urls: 'stun:" . self::$host . ":{$udpPort}'}]});"
             . "pc.createDataChannel('x'); pc.createOffer().then(function (o) { return pc.setLocalDescription(o); });</script><p>ok</p>";
-        [$status] = $this->request('/api/pdf', 'POST', 'abc', ['html' => $html]);
+        if ($entry === 'api') {
+            [$status] = $this->request('/api/pdf', 'POST', 'abc', ['html' => $html]);
+        } else {
+            $ctx = stream_context_create(['http' => ['method' => 'POST', 'ignore_errors' => true, 'timeout' => 60,
+                'header' => ['Content-Type: application/x-www-form-urlencoded', 'Authorization: Basic ' . base64_encode('u:p')],
+                'content' => http_build_query(['html' => $html])]]);
+            file_get_contents('http://' . self::$host . ':' . self::$port . '/', false, $ctx);
+            preg_match('#HTTP/\S+ (\d+)#', $http_response_header[0], $m);
+            $status = (int) $m[1];
+        }
         usleep(500000);
 
         $this->assertSame(200, $status);
